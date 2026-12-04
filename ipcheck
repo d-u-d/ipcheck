@@ -595,8 +595,10 @@ def comparison_rows(report):
 def comparison_table(entries, color):
     columns = [comparison_rows(report) for _, report in entries]
     names = dict.fromkeys(name for column in columns for name in column)
-    width = max(11, min(32, (shutil.get_terminal_size((120, 24)).columns - 26) // len(columns) - 3))
-    widths = [23] + [width] * len(columns)
+    label_width = max(map(len, ("Параметр", *names)))
+    remaining = shutil.get_terminal_size((120, 24)).columns - label_width
+    width = max(11, min(32, remaining // len(columns) - 3))
+    widths = [label_width, max(width, len("Прямое соединение"))] + [width] * (len(columns) - 1)
 
     def emit(cells):
         wrapped = []
