@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "project_id": "ipcheck",
+  "routes": [
+    {
+      "id": "cli",
+      "description": "Проверка командной строки на Маке",
+      "event": "source_changed",
+      "paths": [
+        "ipcheck",
+        "poligon.json"
+      ],
+      "target_id": "mac",
+      "task_id": "ipcheck-cli",
+      "input_kind": "snapshot",
+      "state": "planned",
+      "checks": [
+        "Проверить --help, отклонение частного адреса и выполнение для публичного IPv4"
+      ],
+      "success_criteria": [
+        "Отдельные ответы v2 и v3, DNSBL возвращает три состояния с контролями"
+      ],
+      "evidence": [
+        "ipcheck"
+      ],
+      "notes": [
+        "Внешние базы могут временно не отвечать"
+      ]
+    },
+    {
+      "id": "installed",
+      "description": "Проверка установленного скрипта",
+      "event": "application_deployed",
+      "paths": [],
+      "target_id": "mac",
+      "task_id": "ipcheck-installed",
+      "input_kind": "application",
+      "state": "planned",
+      "checks": [
+        "Запустить ipcheck через PATH с IP и с --self --json"
+      ],
+      "success_criteria": [
+        "Команда доступна и для собственного выхода возвращает раздельные наблюдения Cloudflare и GTM"
+      ],
+      "evidence": [
+        "ipcheck"
+      ],
+      "notes": [
+        "Внешние базы могут временно не отвечать"
+      ]
+    }
+  ]
+}

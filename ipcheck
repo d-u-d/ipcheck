@@ -1,0 +1,149 @@
+#!/bin/sh
+if [ "$#" -eq 0 ]; then
+    set -- --self
+fi
+exec python3 - "$@" <<'IPCHECK_PYTHON'
+"""Проверка репутации публичного IP и текущего сетевого выхода."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+import ipaddress
+import json
+import re
+import subprocess
+import sys
+import time
+from urllib.request import Request, urlopen
+
+ZONES = {
+    "zen.spamhaus.org": {f"127.0.0.{i}" for i in (2, 3, 4, 9, 10, 11)},
+    "bl.spamcop.net": {"127.0.0.2"},
+    "b.barracudacentral.org": {"127.0.0.2"},
+}
+
+
+def get_json(url):
+    with urlopen(Request(url, headers={"Accept": "application/json"}), timeout=10) as res:
+        return json.load(res)
+
+
+def proxycheck(ip, version):
+    suffix = "?vpn=1&asn=1&risk=1" if version == 2 else ""
+    data = get_json(f"https://proxycheck.io/v{version}/{ip}{suffix}")
+    if ip not in data:
+        raise ValueError(data.get("message", "в ответе нет адреса"))
+    item = data[ip]
+    if version == 2:
+        return {key: item[key] for key in ("risk", "proxy", "type") if key in item}
+    return {key: item["detections"][key] for key in ("risk", "proxy", "vpn", "hosting", "tor")}
+
+
+def geo(ip):
+    result = get_json(f"http://ip-api.com/json/{ip}?fields=status,message,query,countryCode,as,hosting,proxy,mobile")
+    if result.get("status") != "success" or ipaddress.ip_address(result["query"]) != ipaddress.ip_address(ip):
+        raise ValueError(result.get("message", "ответ для другого IP"))
+    return {k: result[k] for k in ("countryCode", "as", "hosting", "proxy", "mobile")}
+
+
+def dns_lookup(ip, zone):
+    name = ".".join(reversed(ip.split("."))) + "." + zone + "."
+    result = subprocess.run(["dig", "+time=3", "+tries=1", "+noall", "+comments", "+answer", name, "A"],
+                            capture_output=True, text=True, timeout=6, check=True)
+    status = re.search(r"status: ([A-Z]+)", result.stdout)
+    answers = re.findall(r"^\S+\s+\d+\s+IN\s+A\s+([\d.]+)\s*$", result.stdout, re.M)
+    return {"status": status[1] if status else "UNKNOWN", "A": sorted(set(answers))}
+
+
+def dnsbl(ip, zone):
+    with ThreadPoolExecutor(3) as pool:
+        pos, neg, target = pool.map(lambda value: dns_lookup(value, zone), ("127.0.0.2", "127.0.0.1", ip))
+    valid = ZONES[zone]
+    positive_ok = pos["status"] == "NOERROR" and "127.0.0.2" in pos["A"] and set(pos["A"]) <= valid
+    absent = {"status": "NXDOMAIN", "A": []}
+    state = "не проверено"
+    if positive_ok and neg == absent:
+        if target == absent:
+            state = "записи нет"
+        elif target["status"] == "NOERROR" and target["A"] and set(target["A"]) <= valid:
+            state = "в списке"
+    return {"результат": state, "ответ": target, "контроль +": pos, "контроль −": neg}
+
+
+def fetch_direct(url, family):
+    result = subprocess.run(["curl", f"-{family}", "--noproxy", "*", "-fsS", "--max-time", "10",
+                             "-w", "\n%{local_ip}", url], capture_output=True, text=True, timeout=12, check=True)
+    return result.stdout.rsplit("\n", 1)
+
+
+def trace(family):
+    body, _ = fetch_direct("https://www.cloudflare.com/cdn-cgi/trace", family)
+    fields = dict(line.split("=", 1) for line in body.splitlines() if "=" in line)
+    return {k: fields[k] for k in ("ip", "loc", "colo")}
+
+
+def google(family):
+    url = f"https://www.googletagmanager.com/gtm.js?id=GTM-ZZZZZZZ&cb={time.time_ns()}"
+    body, local = fetch_direct(url, family)
+    m = re.search(r'"30":"([A-Z]{2})"(?:,"31":"[^"]*")?,"32":(?:true|false)', body)
+    if not m:
+        raise ValueError("поле страны в ответе GTM не распознано")
+    return {"страна запроса GTM": m[1], "локальный IP соединения": local}
+
+
+def safe(job):
+    try:
+        return job()
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        return {"результат": "не проверено", "причина": str(error)}
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="ipcheck", description=__doc__)
+    modes = parser.add_mutually_exclusive_group(required=True)
+    modes.add_argument("ip", nargs="?", help="публичный адрес для проверки")
+    modes.add_argument("--self", action="store_true", help="проверить прямой выход терминала")
+    parser.add_argument("--ipv6", action="store_true", help="использовать IPv6 в режиме --self")
+    parser.add_argument("--json", action="store_true", help="показать полный отчёт в JSON")
+    args = parser.parse_args()
+    if args.ipv6 and not args.self:
+        parser.error("--ipv6 применяется с --self")
+    report = {"время UTC": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+    family = 6 if args.ipv6 else 4
+    if args.self:
+        report["Cloudflare"] = safe(lambda: trace(family))
+        report["Google Tag Manager"] = safe(lambda: google(family))
+        ip = report["Cloudflare"].get("ip")
+    else:
+        ip = args.ip
+    if ip:
+        try:
+            address = ipaddress.ip_address(ip)
+            if not address.is_global or address.is_multicast:
+                raise ValueError("нужен публичный unicast IP")
+        except ValueError as error:
+            parser.error(str(error))
+        ip = str(address)
+        report["IP"] = ip
+        jobs = {"ip-api": lambda: geo(ip), "proxycheck v2": lambda: proxycheck(ip, 2),
+                "proxycheck v3": lambda: proxycheck(ip, 3)}
+        if address.version == 4:
+            jobs.update({z: (lambda zone=z: dnsbl(ip, zone)) for z in ZONES})
+        else:
+            report["DNSBL"] = "IPv4-проверки пропущены для IPv6"
+        with ThreadPoolExecutor(len(jobs)) as pool:
+            report.update(zip(jobs, pool.map(safe, jobs.values())))
+    if args.json:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+    else:
+        for k, v in report.items():
+            if k in ZONES and "ответ" in v:
+                print(f"{k}: {v['результат']} ({v['ответ']['status']}, {', '.join(v['ответ']['A']) or 'нет A'})")
+            else:
+                print(k, json.dumps(v, ensure_ascii=False) if isinstance(v, dict) else v, sep=": ")
+    return 0 if ip else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+IPCHECK_PYTHON
