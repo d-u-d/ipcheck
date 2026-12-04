@@ -2,9 +2,11 @@
 if [ "$#" -eq 0 ]; then
     set -- --self
 fi
-exec python3 - "$@" <<'IPCHECK_PYTHON'
+exec python3 - "$@" 3<&0 <<'IPCHECK_PYTHON'
 """Проверка репутации публичного IP и текущего сетевого выхода."""
 import argparse
+import termios
+import textwrap
 import getpass
 import shutil
 import select
@@ -468,34 +470,10 @@ def terminal(report, color):
             row(mark + " " + check["название"], str(check["значение"]) + suffix, code)
 
 
-def main():
-    parser = argparse.ArgumentParser(prog="ipcheck", description=__doc__)
-    modes = parser.add_mutually_exclusive_group()
-    modes.add_argument("ip", nargs="?", help="публичный адрес для проверки")
-    modes.add_argument("--self", action="store_true", help="проверить прямой выход терминала")
-    parser.add_argument("--proxy", nargs="?", const="", metavar="ПРОТОКОЛ:IP:ПОРТ[:ЛОГИН:ПАРОЛЬ]",
-                        help="проверить выход http/https/socks5; без значения — скрытый ввод")
-    parser.add_argument("--ipv6", action="store_true", help="использовать IPv6 в режиме --self")
-    parser.add_argument("--json", action="store_true", help="показать полный отчёт в JSON")
-    parser.add_argument("--ip-only", action="store_true", help="пропустить локальные проверки Chrome")
-    parser.add_argument("--color", choices=("auto", "always", "never"), default="auto", help="цвет терминального отчёта")
-    args = parser.parse_args()
-    if not args.ip:
-        args.self = True
-    if args.ipv6 and not args.self:
-        parser.error("--ipv6 применяется с --self")
+def collect(args, proxy=None):
     report = {"время UTC": datetime.now(timezone.utc).isoformat(timespec="seconds")}
     report["режим"] = "свой выход" if args.self else "указанный IP"
-    proxy = None
-    if args.proxy is not None:
-        if args.ip or args.ipv6:
-            parser.error("--proxy определяет выходной IP автоматически; отдельный IP и --ipv6 здесь неприменимы")
-        try:
-            proxy = proxy_config(args.proxy or getpass.getpass("Параметры прокси: "))
-        except EOFError:
-            parser.error("для скрытого ввода требуется терминал")
-        except ValueError as error:
-            parser.error(str(error))
+    if proxy:
         report["режим"] = "выход прокси"
         report["Браузер"] = {"причина":"проверка прокси из терминала, Chrome не запускался"}
     family = 6 if args.ipv6 else 4
@@ -511,7 +489,7 @@ def main():
             if not address.is_global or address.is_multicast:
                 raise ValueError("нужен публичный unicast IP")
         except ValueError as error:
-            parser.error(str(error))
+            raise ValueError("источник вернул непубличный или некорректный IP") from error
         ip = str(address)
         report["IP"] = ip
         jobs = {"ip-api": lambda: geo(ip), "proxycheck v2": lambda: proxycheck(ip, 2),
@@ -541,11 +519,169 @@ def main():
                                 "нет подтверждённого совпадения", "источник": "Google Gemini Help 13575153"}
     report["Оценка IP"] = rating(report)
     report["Профили"] = profile_scores(report)
+    return report
+
+
+def read_list(path):
+    if path == "-":
+        stream = os.fdopen(os.dup(3), encoding="utf-8")
+    else:
+        stream = open(path, encoding="utf-8-sig")
+    with stream:
+        values = []
+        tty = stream.isatty()
+        previous = None
+        try:
+            if tty:
+                print("Вставь до 10 прокси, по одному в строке. Пустая строка завершает ввод.",
+                      file=sys.stderr, flush=True)
+                previous = termios.tcgetattr(stream.fileno())
+                settings = termios.tcgetattr(stream.fileno())
+                settings[3] &= ~termios.ECHO
+                termios.tcsetattr(stream.fileno(), termios.TCSANOW, settings)
+            for line in stream:
+                value = line.rstrip("\r\n")
+                if not value:
+                    if tty:
+                        break
+                    continue
+                values.append(value)
+                if len(values) > 10:
+                    raise ValueError("допустимо от 1 до 10 прокси")
+        finally:
+            if previous is not None:
+                termios.tcsetattr(stream.fileno(), termios.TCSANOW, previous)
+                print(file=sys.stderr)
+    if not values:
+        raise ValueError("список прокси пуст")
+    return values
+
+
+def comparison_rows(report):
+    rows = {}
+    def add(name, value, color="36"):
+        rows[name] = (str(value), color)
+
+    def fields(prefix, value):
+        if isinstance(value, dict):
+            for key, child in value.items():
+                fields(f"{prefix} / {key}", child)
+        else:
+            text = ", ".join(map(str, value)) or "—" if isinstance(value, list) else value
+            code = {"записи нет": "32", "в списке": "31", "не проверено": "33"}.get(str(text), "36")
+            add(prefix, text, code)
+
+    add("Выходной IP", report.get("IP", "не определён"), "32" if report.get("IP") else "31")
+    for name, value in report.items():
+        if name not in ("IP", "Оценка IP", "Профили"):
+            fields(name, value)
+    rating = report["Оценка IP"]
+    for title, pts, weight in rating["пункты"]:
+        add("Оценка IP / " + title, f"{pts}/{weight}")
+    add("Оценка IP / итого", f"{rating['баллы']}/{rating['проверенный максимум']} измеренных из {rating['полный максимум']}")
+    for profile, data in report["Профили"].items():
+        prefix = profile.upper() + " / "
+        score = data["балл"]
+        add(prefix + "итого", f"{score}/100" if score is not None else "нет данных", "35")
+        add(prefix + "основание", f"{data['набранные']}/{data['измеренный максимум']} измеренных из {data['полный максимум']}")
+        for check in data["проверки"]:
+            pts = check["баллы"]
+            suffix = f" · {pts}/{check['максимум']}" if pts is not None else ""
+            add(prefix + check["название"], str(check["значение"]) + suffix,
+                {"ok":"32","warn":"33","bad":"31"}.get(check["статус"], "36"))
+    return rows
+
+
+def comparison_table(entries, color):
+    columns = [comparison_rows(report) for _, report in entries]
+    names = dict.fromkeys(name for column in columns for name in column)
+    width = max(11, min(32, (shutil.get_terminal_size((120, 24)).columns - 26) // len(columns) - 3))
+    widths = [23] + [width] * len(columns)
+
+    def emit(cells):
+        wrapped = []
+        for (value, code), limit in zip(cells, widths):
+            clean = re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", value)
+            wrapped.append((textwrap.wrap(clean, width=limit) or [""], code))
+        for i in range(max(len(lines) for lines, _ in wrapped)):
+            parts = []
+            for (lines, code), limit in zip(wrapped, widths):
+                value = (lines[i] if i < len(lines) else "").ljust(limit)
+                parts.append(f"\033[{code}m{value}\033[0m" if color else value)
+            print(" │ ".join(parts))
+
+    emit([("Параметр", "1;36")] + [(f"{i}. {label}", "1;36") for i, (label, _) in enumerate(entries, 1)])
+    print("─┼─".join("─" * w for w in widths))
+    for name in names:
+        emit([(name, "1")] + [col.get(name, ("—", "90")) for col in columns])
+
+
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="ipcheck", description=__doc__)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("ip", nargs="?", help="публичный адрес для проверки")
+    modes.add_argument("--self", action="store_true", help="проверить прямой выход терминала")
+    proxies = parser.add_mutually_exclusive_group()
+    proxies.add_argument("--proxy-list", nargs="?", const="-", metavar="ФАЙЛ",
+                         help="сравнить 1–10 прокси: файл или стандартный ввод, по одному на строку")
+    proxies.add_argument("--proxy", nargs="?", const="", metavar="ПРОТОКОЛ:IP:ПОРТ[:ЛОГИН:ПАРОЛЬ]",
+                        help="проверить выход http/https/socks5; без значения — скрытый ввод")
+    parser.add_argument("--ipv6", action="store_true", help="использовать IPv6 в режиме --self")
+    parser.add_argument("--json", action="store_true", help="показать полный отчёт в JSON")
+    parser.add_argument("--ip-only", action="store_true", help="пропустить локальные проверки Chrome")
+    parser.add_argument("--color", choices=("auto", "always", "never"), default="auto", help="цвет терминального отчёта")
+    args = parser.parse_args()
+    if not args.ip:
+        args.self = True
+    if args.ipv6 and not args.self:
+        parser.error("--ipv6 применяется с --self")
+    color = args.color == "always" or (args.color == "auto" and sys.stdout.isatty() and "NO_COLOR" not in os.environ)
+    try:
+        if args.proxy_list is not None or args.proxy is not None:
+            if args.ip or args.ipv6:
+                parser.error("прокси автоматически определяет свой выход; убери отдельный IP или --ipv6")
+            if args.proxy_list is not None:
+                values = read_list(args.proxy_list)
+                configs = []
+                for i, value in enumerate(values, 1):
+                    try:
+                        config = proxy_config(value)
+                    except ValueError as exc:
+                        parser.error(f"прокси {i}: {exc}")
+                    label = config.split('"')[1].replace("socks5h://", "socks5://")
+                    configs.append((label, config))
+
+                def one(entry):
+                    label, config = entry
+                    try:
+                        return label, collect(args, config)
+                    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+                        failed = {"режим":"выход прокси", "Ошибка":str(exc)}
+                        failed["Оценка IP"] = rating(failed)
+                        failed["Профили"] = profile_scores(failed)
+                        return label, failed
+
+                with ThreadPoolExecutor(max_workers=min(3,len(configs))) as pool:
+                    entries = list(pool.map(one, configs))
+                if args.json:
+                    print(json.dumps([{"прокси": label, "отчёт": report} for label, report in entries],
+                                     indent=2, ensure_ascii=False))
+                else:
+                    comparison_table(entries, color)
+                return 0 if all(report.get("IP") for _, report in entries) else 1
+            proxy = proxy_config(args.proxy or getpass.getpass("Параметры прокси: "))
+        else:
+            proxy = None
+        report = collect(args, proxy)
+    except (OSError, EOFError, ValueError) as exc:
+        parser.error(str(exc))
     if args.json:
         print(json.dumps(report, indent=2, ensure_ascii=False))
     else:
-        terminal(report, args.color == "always" or (args.color == "auto" and sys.stdout.isatty() and "NO_COLOR" not in os.environ))
-    return 0 if ip else 1
+        terminal(report, color)
+    return 0 if report.get("IP") else 1
 
 
 if __name__ == "__main__":
