@@ -5,6 +5,7 @@ fi
 exec python3 - "$@" <<'IPCHECK_PYTHON'
 """Проверка репутации публичного IP и текущего сетевого выхода."""
 import argparse
+import getpass
 import shutil
 import select
 import tempfile
@@ -127,21 +128,51 @@ def zen(ip):
         connection.close()
 
 
-def fetch_direct(url, family):
-    result = subprocess.run(["curl", f"-{family}", "--noproxy", "*", "-fsS", "--max-time", "10",
-                             "-w", "\n%{local_ip}", url], capture_output=True, text=True, timeout=12, check=True)
+def proxy_config(value):
+    match = re.fullmatch(r"(http|https|socks5):(\[[0-9a-fA-F:./]+\]|[^:]+):([0-9]{1,5})(?::([^:]+):(.+))?", value)
+    if not match or any(ord(c) < 32 or ord(c) == 127 for c in value):
+        raise ValueError("ожидается протокол:IP:порт[:логин:пароль]")
+    protocol, host, port, user, password = match.groups()
+    try:
+        addr = ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        raise ValueError("неверный IP прокси") from None
+    if not 1 <= int(port) <= 65535:
+        raise ValueError("порт прокси должен быть от 1 до 65535")
+    endpoint = f"[{addr}]" if addr.version == 6 else str(addr)
+    scheme = "socks5h" if protocol == "socks5" else protocol
+    config = f'proxy = "{scheme}://{endpoint}:{port}"\n'
+    if user:
+        credentials = (user + ":" + password).replace("\\", "\\\\").replace('"', '\\"')
+        config += f'proxy-user = "{credentials}"\n'
+    return config
+
+
+def fetch_direct(url, family, proxy=None):
+    cmd = ["curl", "-q", "--noproxy", "" if proxy else "*", "-fsS", "--max-time", "10",
+           "-w", "\n%{local_ip}"]
+    if proxy:
+        cmd.extend(["--config", "-"])
+    else:
+        cmd.append(f"-{family}")
+    result = subprocess.run([*cmd, url], input=proxy, capture_output=True, text=True, timeout=12)
+    if result.returncode:
+        reason = {5:"адрес прокси недоступен", 7:"соединение не установлено",
+                  22:"ошибка HTTP", 28:"тайм-аут", 60:"ошибка сертификата",
+                  97:"ошибка соединения или авторизации прокси"}.get(result.returncode, "ошибка запроса")
+        raise ValueError(f"{reason} (curl {result.returncode})")
     return result.stdout.rsplit("\n", 1)
 
 
-def trace(family):
-    body, _ = fetch_direct("https://www.cloudflare.com/cdn-cgi/trace", family)
+def trace(family, proxy=None):
+    body, _ = fetch_direct("https://www.cloudflare.com/cdn-cgi/trace", family, proxy)
     fields = dict(line.split("=", 1) for line in body.splitlines() if "=" in line)
     return {k: fields[k] for k in ("ip", "loc", "colo")}
 
 
-def google(family):
+def google(family, proxy=None):
     url = f"https://www.googletagmanager.com/gtm.js?id=GTM-ZZZZZZZ&cb={time.time_ns()}"
-    body, local = fetch_direct(url, family)
+    body, local = fetch_direct(url, family, proxy)
     m = re.search(r'"30":"([A-Z]{2})"(?:,"31":"[^"]*")?,"32":(?:true|false)', body)
     if not m:
         raise ValueError("поле страны в ответе GTM не распознано")
@@ -257,8 +288,8 @@ BROWSER_PROBE = r"""(async () => {
 })()"""
 
 
-def claude_edge(family):
-    text, _ = fetch_direct("https://claude.ai/cdn-cgi/trace", family)
+def claude_edge(family, proxy=None):
+    text, _ = fetch_direct("https://claude.ai/cdn-cgi/trace", family, proxy)
     fields = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
     return {"ip": str(ipaddress.ip_address(fields["ip"])), "loc": fields.get("loc")}
 
@@ -280,7 +311,7 @@ def gemini_regions():
 
 def profile_scores(report):
     ip = report.get("IP")
-    own = report["режим"] == "свой выход"
+    own = report["режим"] in ("свой выход", "выход прокси")
     geo_data = report.get("ip-api", {})
     country = geo_data.get("countryCode")
     country_cf = report.get("Cloudflare", {}).get("loc")
@@ -442,6 +473,8 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("ip", nargs="?", help="публичный адрес для проверки")
     modes.add_argument("--self", action="store_true", help="проверить прямой выход терминала")
+    parser.add_argument("--proxy", nargs="?", const="", metavar="ПРОТОКОЛ:IP:ПОРТ[:ЛОГИН:ПАРОЛЬ]",
+                        help="проверить выход http/https/socks5; без значения — скрытый ввод")
     parser.add_argument("--ipv6", action="store_true", help="использовать IPv6 в режиме --self")
     parser.add_argument("--json", action="store_true", help="показать полный отчёт в JSON")
     parser.add_argument("--ip-only", action="store_true", help="пропустить локальные проверки Chrome")
@@ -453,10 +486,22 @@ def main():
         parser.error("--ipv6 применяется с --self")
     report = {"время UTC": datetime.now(timezone.utc).isoformat(timespec="seconds")}
     report["режим"] = "свой выход" if args.self else "указанный IP"
+    proxy = None
+    if args.proxy is not None:
+        if args.ip or args.ipv6:
+            parser.error("--proxy определяет выходной IP автоматически; отдельный IP и --ipv6 здесь неприменимы")
+        try:
+            proxy = proxy_config(args.proxy or getpass.getpass("Параметры прокси: "))
+        except EOFError:
+            parser.error("для скрытого ввода требуется терминал")
+        except ValueError as error:
+            parser.error(str(error))
+        report["режим"] = "выход прокси"
+        report["Браузер"] = {"причина":"проверка прокси из терминала, Chrome не запускался"}
     family = 6 if args.ipv6 else 4
     if args.self:
-        report["Cloudflare"] = safe(lambda: trace(family))
-        report["Google Tag Manager"] = safe(lambda: google(family))
+        report["Cloudflare"] = safe(lambda: trace(family, proxy))
+        report["Google Tag Manager"] = safe(lambda: google(family, proxy))
         ip = report["Cloudflare"].get("ip")
     else:
         ip = args.ip
@@ -477,9 +522,10 @@ def main():
             report["DNSBL"] = "IPv4-проверки пропущены для IPv6"
         jobs["zen.spamhaus.org"] = lambda: zen(ip)
         if args.self:
-            jobs["Claude edge"] = lambda: claude_edge(family)
-            jobs["Выход IPv6"] = (lambda: report["Cloudflare"]) if family == 6 else (lambda: trace(6))
-            if not args.ip_only:
+            jobs["Claude edge"] = lambda: claude_edge(family, proxy)
+            if not proxy:
+                jobs["Выход IPv6"] = (lambda: report["Cloudflare"]) if family == 6 else (lambda: trace(6))
+            if not proxy and not args.ip_only:
                 jobs["Браузер"] = browser_report
                 jobs["Корневой сертификат"] = root_certificate
         jobs["Страны Gemini"] = gemini_regions
