@@ -11,6 +11,7 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import http.client
+import html
 import os
 from pathlib import Path
 import ipaddress
@@ -45,10 +46,10 @@ def proxycheck(ip, version):
 
 
 def geo(ip):
-    result = get_json(f"http://ip-api.com/json/{ip}?fields=status,message,query,countryCode,as,hosting,proxy,mobile")
+    result = get_json(f"http://ip-api.com/json/{ip}?fields=status,message,query,country,countryCode,as,hosting,proxy,mobile,timezone")
     if result.get("status") != "success" or ipaddress.ip_address(result["query"]) != ipaddress.ip_address(ip):
         raise ValueError(result.get("message", "ответ для другого IP"))
-    return {k: result[k] for k in ("countryCode", "as", "hosting", "proxy", "mobile")}
+    return {k: result[k] for k in ("country", "countryCode", "as", "hosting", "proxy", "mobile", "timezone")}
 
 
 def dns_lookup(ip, zone):
@@ -154,7 +155,7 @@ def safe(job):
         return {"результат": "не проверено", "причина": str(error)}
 
 
-def browser_report(ip):
+def browser_report():
     chrome = next((p for p in (shutil.which("google-chrome"), shutil.which("chromium"),
                                shutil.which("chromium-browser"),
                                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
@@ -196,25 +197,20 @@ def browser_report(ip):
                         raise ValueError("Chrome завершился до получения отчёта")
                     pending.extend(block)
 
-            def profile(name):
-                target = call("Target.createTarget", {"url": "about:blank"})["targetId"]
-                try:
-                    session = call("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"]
-                    url = "https://ipnorm.com/?p=" + name + ("&ip=" + ip if ip else "")
-                    call("Page.navigate", {"url": url}, session)
-                    deadline = time.monotonic() + 70
-                    while time.monotonic() < deadline:
-                        read = call("Runtime.evaluate", {"expression": BROWSER_ROWS, "returnByValue": True}, session)
-                        data = read.get("result", {}).get("value")
-                        if data:
-                            return data
-                        time.sleep(.35)
-                    return {"причина": "ipnorm не завершил проверку за 70 с"}
-                finally:
-                    call("Target.closeTarget", {"targetId": target})
-
             try:
-                return {name: safe(lambda: profile(name)) for name in ("claude", "google")}
+                page = Path(directory) / "probe.html"
+                page.write_text("<!doctype html><meta charset=utf-8><title>IP check</title>")
+                target = call("Target.createTarget", {"url":"about:blank"})["targetId"]
+                session = call("Target.attachToTarget", {"targetId":target,"flatten":True})["sessionId"]
+                call("Page.navigate", {"url":page.as_uri()}, session)
+                for _ in range(50):
+                    state = call("Runtime.evaluate", {"expression":"location.protocol","returnByValue":True}, session)
+                    if state.get("result", {}).get("value") == "file:":
+                        break
+                    time.sleep(.05)
+                result = call("Runtime.evaluate", {"expression":BROWSER_PROBE, "awaitPromise":True,
+                              "returnByValue":True}, session)
+                return result.get("result", {}).get("value") or {"причина":"нет результата от Chrome"}
             finally:
                 proc.terminate()
                 try:
@@ -223,19 +219,155 @@ def browser_report(ip):
                     proc.kill()
 
 
-BROWSER_ROWS = """(() => {
- const q = s => document.querySelector(s);
- const state = q('#stage')?.dataset.state;
- if (state === 'fail') return {причина: q('#err')?.textContent || 'ошибка ipnorm'};
- if (state !== 'done') return null;
- const rows = [...document.querySelectorAll('#checks [role=listitem]')].map(e => ({
-   статус: [...e.classList].find(c => c.startsWith('s-'))?.slice(2),
-   название: e.querySelector('.lbl')?.textContent, значение: e.querySelector('.v')?.textContent
- }));
- const score = q('#score')?.firstChild?.nodeValue?.trim();
- if (!rows.length || !/^\\d+$/.test(score)) return null;
- return {балл: Number(score), адрес: q('#f-ip')?.textContent, проверки: rows};
+BROWSER_PROBE = r"""(async () => {
+  const rtc = async () => {
+    const pc = new RTCPeerConnection({iceServers:[{urls:"stun:stun.l.google.com:19302"}]});
+    const addresses = new Set();
+    try {
+      const completed = new Promise(resolve => {
+        const timer = setTimeout(() => resolve(false), 3500);
+        pc.onicecandidate = ({candidate}) => {
+          if (!candidate) { clearTimeout(timer); resolve(true); }
+          else if (candidate.address) addresses.add(candidate.address);
+        };
+      });
+      pc.createDataChannel("probe");
+      await pc.setLocalDescription(await pc.createOffer());
+      return {addresses:[...addresses], complete:await completed};
+    } finally { pc.close(); }
+  };
+  const names = ["PT Sans", "PT Serif", "PT Mono"];
+  const fonts = await Promise.all(names.map(async name => {
+    try { await new FontFace(name, 'local("' + name + '")').load(); return name; }
+    catch { return null; }
+  }));
+  const probe = async (url, json) => {
+    try {
+      const r = await fetch(url, {cache:"no-store", signal:AbortSignal.timeout(4500)});
+      if (!r.ok) return null;
+      return json ? await r.json() : Object.fromEntries((await r.text()).trim().split("\n").map(x => x.split("=")));
+    } catch { return null; }
+  };
+  const [ice, edge, dns] = await Promise.all([rtc().catch(() => null),
+    probe("https://www.cloudflare.com/cdn-cgi/trace", false),
+    probe("https://" + crypto.randomUUID() + ".edns.ip-api.com/json", true)]);
+  return {languages:navigator.languages, timezone:Intl.DateTimeFormat().resolvedOptions().timeZone,
+    region:new Intl.Locale(navigator.language).region || null, webdriver:navigator.webdriver,
+    fonts:fonts.filter(Boolean), rtc:ice, exit:edge?.ip, resolver:dns?.dns || null};
 })()"""
+
+
+def claude_edge(family):
+    text, _ = fetch_direct("https://claude.ai/cdn-cgi/trace", family)
+    fields = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
+    return {"ip": str(ipaddress.ip_address(fields["ip"])), "loc": fields.get("loc")}
+
+
+def gemini_regions():
+    url = "https://support.google.com/gemini/answer/13575153?hl=en"
+    with urlopen(url, timeout=8) as response:
+        page = response.read().decode("utf-8")
+    heading = "<h2>Supported countries &amp; territories</h2>"
+    if heading not in page:
+        raise ValueError("список стран Gemini не распознан")
+    table = page.split(heading, 1)[1].split("</table>", 1)[0]
+    names = {html.unescape(re.sub(r"<[^>]*>", "", x)).strip().casefold()
+             for x in re.findall(r"<li>(.*?)</li>", table, re.S)}
+    if not {"france", "canada", "israel"} <= names or len(names) < 200:
+        raise ValueError("неполный список стран Gemini")
+    return names
+
+
+def profile_scores(report):
+    ip = report.get("IP")
+    own = report["режим"] == "свой выход"
+    geo_data = report.get("ip-api", {})
+    country = geo_data.get("countryCode")
+    country_cf = report.get("Cloudflare", {}).get("loc")
+    gtm = report.get("Google Tag Manager", {}).get("страна запроса GTM")
+    browser = report.get("Браузер", {})
+    browser_ok = bool(ip and browser.get("exit") == ip and own)
+    scope = ("доступно при запуске с проверяемого выхода" if not own else
+             browser.get("причина") or "выход браузера не подтверждён")
+    det = report.get("proxycheck v3", {})
+    risk = det.get("risk")
+    rep_points = int((100-risk)/10 + .5) if type(risk) in (float,int) and 0 <= risk <= 100 else None
+    results = {z: report.get(z, {}).get("результат", "не проверено") for z in ZONES}
+    listed = [z for z,v in results.items() if v == "в списке"]
+    clean = all(v == "записи нет" for v in results.values())
+    lists = 0 if listed else 8 if clean else None
+    profile = {"claude": [], "google": []}
+
+    def add(name, title, detail, points=None, maximum=0):
+        status = "info" if points is None else "ok" if points == maximum else "warn" if points else "bad"
+        profile[name].append({"название":title, "значение":detail, "баллы":points,
+                              "максимум":maximum, "статус":status})
+
+    network = None
+    if all(isinstance(geo_data.get(k), bool) for k in ("mobile","hosting","proxy")):
+        network = ("мобильная" if geo_data["mobile"] else "хостинг" if geo_data["hosting"]
+                   else "прокси" if geo_data["proxy"] else "без флагов")
+    for name in profile:
+        add(name, "Тип сети · ip-api", network or "нет данных",
+            {"мобильная":13,"хостинг":5,"прокси":6,"без флагов":15}.get(network), 15)
+        add(name, "Риск · proxycheck v3", f"{risk}/100" if rep_points is not None else "нет данных", rep_points, 10)
+        add(name, "DNSBL · три независимых запроса", " · ".join(f"{z}: {v}" for z,v in results.items()), lists, 8)
+        add(name, "Флаги · proxycheck v3", " · ".join(f"{k}={det[k]}" for k in ("vpn","proxy","tor") if k in det) or "нет данных")
+        add(name, "Адрес и оператор", " · ".join(filter(None,[ip,country,geo_data.get("as")])))
+    edge = report.get("Claude edge", {}).get("ip")
+    add("claude", "IP на узле Claude", edge or ("узел не ответил" if own else scope),
+        10 * (edge == ip) if edge and own else None, 10)
+    add("google", "Страна запроса Google Tag Manager", gtm or ("нет ответа GTM" if own else scope))
+    support = report.get("Gemini web", {})
+    add("google", "Страна IP в перечне Gemini web · Google Help", support.get("состояние","нет данных"))
+    agreement = (10 * (country == country_cf == gtm)) if all([country,country_cf,gtm]) and own else None
+    add("google","Согласованность стран", f"GTM {gtm or '—'} · Cloudflare {country_cf or '—'} · ip-api {country or '—'}", agreement, 10)
+    v6 = report.get("Выход IPv6", {})
+    add("google", "Выход IPv6 · Cloudflare", " · ".join(filter(None,[v6.get("ip"),v6.get("loc")])) or
+        ("IPv6-выход не подтверждён" if own else scope))
+    langs = browser.get("languages") or []
+    tz = browser.get("timezone")
+    resolver = browser.get("resolver") or {}
+    rtc = browser.get("rtc") or {}
+    publics = []
+    for value in rtc.get("addresses", []):
+        try:
+            address = ipaddress.ip_address(value)
+            if address.is_global:
+                publics.append(str(address))
+        except ValueError:
+            pass
+    for name in profile:
+        add(name, "WebRTC · публичные ICE-адреса",
+            (", ".join(publics) or ("публичный адрес не обнаружен" if rtc.get("complete") else "сбор не завершён")) if browser_ok else scope,
+            5 * all(x == ip for x in publics) if browser_ok and publics and rtc.get("complete") else None, 5)
+        add(name, "DNS-резолвер браузера · EDNS", (resolver.get("geo") or resolver.get("ip") or "нет ответа") if browser_ok else scope)
+        add(name, "Языки браузера", ", ".join(langs) if browser_ok and langs else scope)
+        add(name, "Страна локали", browser.get("region") or "не задана" if browser_ok else scope)
+        add(name, "Часовой пояс", f"{tz} · у IP {geo_data.get('timezone') or '—'}" if browser_ok else scope)
+        add(name, "Локальные шрифты PT Sans / Serif / Mono", (", ".join(browser.get("fonts", [])) or "не обнаружены") if browser_ok else scope)
+        add(name, "Сертификат Russian Trusted Root CA", report.get("Корневой сертификат", {}).get("состояние","нет измерения") if own else scope)
+        add(name, "Автоматизация Chrome · webdriver", str(browser.get("webdriver")) if browser_ok else scope)
+    out = {}
+    for name, rows in profile.items():
+        measured = [r for r in rows if r["баллы"] is not None]
+        earned = sum(r["баллы"] for r in measured)
+        base = sum(r["максимум"] for r in measured)
+        out[name] = {"балл": round(100*earned/base) if base else None, "набранные":earned,
+                     "измеренный максимум":base, "полный максимум":sum(r["максимум"] for r in rows),
+                     "проверки":rows}
+    return out
+
+
+def root_certificate():
+    if sys.platform != "darwin":
+        return {"состояние":"проверка связки ключей доступна на macOS"}
+    r = subprocess.run(["security","find-certificate","-a","-c","Russian Trusted Root CA","-Z"],
+                       capture_output=True, timeout=5)
+    found = b"SHA-256 hash:" in r.stdout
+    return {"состояние": "найден в связках ключей macOS" if found else
+            "не найден в связках ключей macOS" if r.returncode in (0,44) else "нет данных"}
+
 
 
 def rating(report):
@@ -265,7 +397,7 @@ def terminal(report, color):
 
     print(paint("IPCHECK  " + report.get("IP", "адрес не определён"), "1;36"))
     for name, value in report.items():
-        if name in ("IP", "Оценка IP", "ipnorm"):
+        if name in ("IP", "Оценка IP", "Профили", "Браузер"):
             continue
         if not isinstance(value, dict):
             row(name, value)
@@ -292,23 +424,17 @@ def terminal(report, color):
     for name, pts, maximum in rating_data["пункты"]:
         row(name, f"{pts}/{maximum}", "32" if pts == maximum else "33")
     row("Итого", f"{rating_data['баллы']} из {rating_data['проверенный максимум']} измеренных · полная шкала 33", "1;36")
-    if "ipnorm" in report:
-        print(paint("Браузерные проверки ipnorm · отдельный профиль Chrome", "1;36"))
-        profiles = report["ipnorm"]
-        if "причина" in profiles:
-            row("Браузер", profiles["причина"], "33")
-        for name in ("claude", "google"):
-            if name not in profiles:
-                continue
-            data = profiles[name]
-            if "проверки" not in data:
-                row(name, data.get("причина", "нет данных"), "33")
-                continue
-            print(paint(f"{name.upper()}  {data['балл']}/100  ·  {data['адрес']}", "1;35"))
-            for check in data["проверки"]:
-                code, mark = {"ok": ("32", "✓"), "warn": ("33", "!"), "bad": ("31", "✗")}.get(check["статус"], ("36", "·"))
-                row(mark + " " + str(check["название"]), check["значение"], code)
-
+    for name, data in report["Профили"].items():
+        score = data["балл"]
+        title = f"{name.upper()} · оценка ipcheck · {score}/100" if score is not None else f"{name.upper()} · недостаточно данных"
+        print(paint(title, "1;35"))
+        row("Основание", f"{data['набранные']}/{data['измеренный максимум']} баллов · измерено весов {data['измеренный максимум']}/{data['полный максимум']}")
+        for check in data["проверки"]:
+            code, mark = {"ok": ("32", "✓"), "warn": ("33", "!"), "bad": ("31", "✗")}.get(check["статус"], ("36", "·"))
+            pts = check["баллы"]
+            weight = check["максимум"]
+            suffix = f" · {pts}/{weight}" if pts is not None else " · без оценки" if weight else ""
+            row(mark + " " + check["название"], str(check["значение"]) + suffix, code)
 
 
 def main():
@@ -318,7 +444,7 @@ def main():
     modes.add_argument("--self", action="store_true", help="проверить прямой выход терминала")
     parser.add_argument("--ipv6", action="store_true", help="использовать IPv6 в режиме --self")
     parser.add_argument("--json", action="store_true", help="показать полный отчёт в JSON")
-    parser.add_argument("--ip-only", action="store_true", help="пропустить браузерные проверки ipnorm.com")
+    parser.add_argument("--ip-only", action="store_true", help="пропустить локальные проверки Chrome")
     parser.add_argument("--color", choices=("auto", "always", "never"), default="auto", help="цвет терминального отчёта")
     args = parser.parse_args()
     if not args.ip:
@@ -326,6 +452,7 @@ def main():
     if args.ipv6 and not args.self:
         parser.error("--ipv6 применяется с --self")
     report = {"время UTC": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+    report["режим"] = "свой выход" if args.self else "указанный IP"
     family = 6 if args.ipv6 else 4
     if args.self:
         report["Cloudflare"] = safe(lambda: trace(family))
@@ -349,11 +476,25 @@ def main():
         else:
             report["DNSBL"] = "IPv4-проверки пропущены для IPv6"
         jobs["zen.spamhaus.org"] = lambda: zen(ip)
-        if not args.ip_only:
-            jobs["ipnorm"] = lambda: browser_report(ip)
+        if args.self:
+            jobs["Claude edge"] = lambda: claude_edge(family)
+            jobs["Выход IPv6"] = (lambda: report["Cloudflare"]) if family == 6 else (lambda: trace(6))
+            if not args.ip_only:
+                jobs["Браузер"] = browser_report
+                jobs["Корневой сертификат"] = root_certificate
+        jobs["Страны Gemini"] = gemini_regions
         with ThreadPoolExecutor(len(jobs)) as pool:
             report.update(zip(jobs, pool.map(safe, jobs.values())))
+        regions = report.pop("Страны Gemini")
+        target_geo = report.get("ip-api", {})
+        label = target_geo.get("country", "")
+        aliases = {"CY":"Republic of Cyprus", "US":"United States", "GB":"United Kingdom"}
+        candidates = [label, aliases.get(target_geo.get("countryCode"), "")]
+        found = isinstance(regions, set) and any(c.casefold() in regions for c in candidates if c)
+        report["Gemini web"] = {"состояние": f"{label} · есть в списке" if found else
+                                "нет подтверждённого совпадения", "источник": "Google Gemini Help 13575153"}
     report["Оценка IP"] = rating(report)
+    report["Профили"] = profile_scores(report)
     if args.json:
         print(json.dumps(report, indent=2, ensure_ascii=False))
     else:
