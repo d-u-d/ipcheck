@@ -6,6 +6,7 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import hashlib
+import html
 import http.client
 import json
 import os
@@ -65,10 +66,28 @@ def forum(email):
     return flag(item.get("appears")), "сообщений: " + str(item.get("frequency", "—"))
 
 
-def cleantalk(email):
+def public_cleantalk(email):
+    conn = http.client.HTTPSConnection("cleantalk.org", timeout=8)
+    try:
+        conn.request("GET", "/blacklists/" + quote(email, safe=""),
+                     headers={"Accept-Language":"en", "User-Agent":"mailcheck/1.1"})
+        response = conn.getresponse()
+        if response.status != 200:
+            return UNKNOWN, f"публичная карточка: HTTP {response.status}"
+        page = response.read(1048576).decode("utf-8", errors="replace")
+        for heading in re.findall(r"<h1\b[^>]*>(.*?)</h1>", page, re.I | re.S):
+            title = " ".join(html.unescape(re.sub(r"<[^>]*>", "", heading)).lower().split())
+            if title == email.lower() + " reported for spam":
+                return LISTED, "публичная карточка CleanTalk"
+        return UNKNOWN, "карточка не подтвердила статус"
+    finally:
+        conn.close()
+
+
+def cleantalk(email, public):
     key = os.getenv("CLEANTALK_API_KEY")
     if not key:
-        return UNKNOWN, "нужен CLEANTALK_API_KEY"
+        return public_cleantalk(email) if public else (UNKNOWN, "без ключа доступна публичная карточка с --public-cleantalk")
     token = "email_" + hashlib.sha256(email.lower().encode()).hexdigest()
     query = urlencode({"method_name":"spam_check","auth_key":key,"email":token})
     data = api("api.cleantalk.org", "/?" + query)
@@ -120,28 +139,38 @@ def hbl_hash(email):
 
 def hbl(email):
     key = os.getenv("SPAMHAUS_DQS_KEY", "")
-    if not re.fullmatch("[a-zA-Z0-9]{26}", key):
-        return UNKNOWN, "нужен SPAMHAUS_DQS_KEY с доступом к HBL"
-    return spamhaus(hbl_hash(email), hbl_hash("user@hbltest.com"),
-                    key + ".hbl.dq.spamhaus.net", {"127.0.3.2"})
-
-
-def dbl(domain):
-    codes = {f"127.0.1.{i}" for i in (2,4,5,6,102,103,104,105,106)}
-    state, detail = run(lambda: spamhaus(domain, "dbltest.com", "dbl.spamhaus.org", codes))
-    if state != UNKNOWN:
+    if re.fullmatch("[a-zA-Z0-9]{26}", key):
+        state, detail = run(lambda: spamhaus(hbl_hash(email), hbl_hash("user@hbltest.com"),
+                                            key + ".hbl.dq.spamhaus.net", {"127.0.3.2"}))
+        if state != UNKNOWN:
+            return state, detail
+    key = https_key()
+    if not key:
+        return UNKNOWN, "нужен ключ Spamhaus с доступом к HBL"
+    control = hbl_hash("user@hbltest.com")
+    state, detail = https_lookup("HBL", control, key, {4002})
+    if state != LISTED:
+        return UNKNOWN, "контроль HBL не прошёл · " + detail
+    target = hbl_hash(email)
+    if target == control:
         return state, detail
+    return https_lookup("HBL", target, key, {4002})
+
+
+def https_key():
     key = os.getenv("SPAMHAUS_QUERY_KEY", "")
     helper = os.path.expanduser("~/bin/kpget")
     if not key and os.access(helper, os.X_OK):
         proc = subprocess.run([helper, "spamhaus"], capture_output=True, text=True, timeout=10)
         if proc.returncode == 0:
             key = proc.stdout.strip()
-    if not key:
-        return state, detail
+    return key
+
+
+def https_lookup(zone, target, key, codes):
     conn = http.client.HTTPSConnection("apibl.spamhaus.net", timeout=8)
     try:
-        conn.request("GET", "/lookup/v1/DBL/" + domain,
+        conn.request("GET", f"/lookup/v1/{zone}/{target}",
                      headers={"Accept":"application/json","Authorization":"Bearer " + key})
         response = conn.getresponse()
         if response.status not in (200, 404):
@@ -151,11 +180,21 @@ def dbl(domain):
             if response.status == 404:
                 return CLEAR, "Spamhaus HTTPS 404"
             records = data.get("resp")
-            if isinstance(records, list) and records and all(x in (2002,2004,2005,2006,2102,2103,2104,2105,2106) for x in records):
+            if isinstance(records, list) and records and all(x in codes for x in records):
                 return LISTED, "Spamhaus HTTPS " + ", ".join(map(str, records))
         return UNKNOWN, "неожиданный ответ Spamhaus HTTPS"
     finally:
         conn.close()
+
+
+def dbl(domain):
+    suffixes = (2,4,5,6,102,103,104,105,106)
+    state, detail = run(lambda: spamhaus(domain, "dbltest.com", "dbl.spamhaus.org",
+                                         {f"127.0.1.{i}" for i in suffixes}))
+    if state != UNKNOWN:
+        return state, detail
+    key = https_key()
+    return https_lookup("DBL", domain, key, {2000+i for i in suffixes}) if key else (state, detail)
 
 
 def mail_route(domain):
@@ -185,11 +224,13 @@ def main():
         "Stop Forum Spam и CleanTalk получают хеш, EmailRep при наличии ключа — полный email. DNS получает домен.")
     parser.add_argument("email", type=address)
     parser.add_argument("--json", action="store_true", help="вывести JSON")
+    parser.add_argument("--public-cleantalk", action="store_true",
+                        help="без ключа отправить полный email для чтения публичной карточки CleanTalk")
     args = parser.parse_args()
     domain = args.email.split("@")[1]
     jobs = [
         ("ящик","Stop Forum Spam",lambda: forum(args.email)),
-        ("ящик","CleanTalk",lambda: cleantalk(args.email)),
+        ("ящик","CleanTalk",lambda: cleantalk(args.email, args.public_cleantalk)),
         ("ящик","EmailRep",lambda: emailrep(args.email)),
         ("ящик","Spamhaus HBL",lambda: hbl(args.email)),
         ("домен","Spamhaus DBL",lambda: dbl(domain)),
