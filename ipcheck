@@ -5,6 +5,9 @@ fi
 exec python3 - "$@" <<'IPCHECK_PYTHON'
 """Проверка репутации публичного IP и текущего сетевого выхода."""
 import argparse
+import shutil
+import select
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import http.client
@@ -19,7 +22,7 @@ import time
 from urllib.request import Request, urlopen
 
 ZONES = {
-    "zen.spamhaus.org": {f"127.0.0.{i}" for i in (2, 3, 4, 9, 10, 11)},
+    "zen.spamhaus.org": {f"127.0.0.{i}" for i in (2, 3, 4, 9, 10, 11, 30)},
     "bl.spamcop.net": {"127.0.0.2"},
     "b.barracudacentral.org": {"127.0.0.2"},
 }
@@ -104,6 +107,11 @@ def zen(ip):
         response = connection.getresponse()
         status = response.status
         result = {"источник": "Spamhaus HTTPS", "HTTP": status, "результат": "не проверено"}
+        if status not in (200, 404):
+            result["причина"] = {401: "Spamhaus отклонил ключ HTTPS", 403: "доступ запрещён",
+                                429: "лимит запросов", 504: "тайм-аут шлюза Spamhaus"}.get(status, "ошибка API")
+        if ipaddress.ip_address(ip).version == 4:
+            result["DNS"] = fallback
         if status in (200, 404):
             data = json.load(response)
             if isinstance(data, dict) and data.get("status") == status:
@@ -146,14 +154,175 @@ def safe(job):
         return {"результат": "не проверено", "причина": str(error)}
 
 
+def browser_report(ip):
+    chrome = next((p for p in (shutil.which("google-chrome"), shutil.which("chromium"),
+                               shutil.which("chromium-browser"),
+                               "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+                   if p and os.access(p, os.X_OK)), None)
+    if not chrome:
+        return {"причина": "для браузерных сигналов требуется Chrome или Chromium"}
+    with tempfile.TemporaryDirectory(prefix="ipcheck-") as directory:
+        args = [chrome, "--headless", "--no-first-run", "--disable-sync", "--disable-extensions",
+                "--disable-background-networking", "--force-prefers-reduced-motion",
+                "--remote-debugging-pipe", "--user-data-dir=" + directory, "about:blank"]
+        # Chrome принимает команды на fd 3, ответы пишет в fd 4.
+        with subprocess.Popen(["sh", "-c", 'exec "$@" 3<&0 4>&1 </dev/null >/dev/null', "sh", *args],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, bufsize=0) as proc:
+            pending = bytearray()
+            seq = 0
+
+            def call(method, params, session=None):
+                nonlocal seq
+                seq += 1
+                msg = {"id": seq, "method": method, "params": params}
+                if session:
+                    msg["sessionId"] = session
+                proc.stdin.write(json.dumps(msg).encode() + b"\0")
+                deadline = time.monotonic() + 10
+                while True:
+                    while b"\0" in pending:
+                        end = pending.index(0)
+                        response = json.loads(pending[:end])
+                        del pending[:end + 1]
+                        if response.get("id") == seq:
+                            if "error" in response:
+                                raise ValueError("браузер отклонил " + method)
+                            return response["result"]
+                    if not select.select([proc.stdout], [], [], max(0, deadline - time.monotonic()))[0]:
+                        raise TimeoutError("истекло время ожидания Chrome")
+                    block = os.read(proc.stdout.fileno(), 65536)
+                    if not block:
+                        raise ValueError("Chrome завершился до получения отчёта")
+                    pending.extend(block)
+
+            def profile(name):
+                target = call("Target.createTarget", {"url": "about:blank"})["targetId"]
+                try:
+                    session = call("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"]
+                    url = "https://ipnorm.com/?p=" + name + ("&ip=" + ip if ip else "")
+                    call("Page.navigate", {"url": url}, session)
+                    deadline = time.monotonic() + 70
+                    while time.monotonic() < deadline:
+                        read = call("Runtime.evaluate", {"expression": BROWSER_ROWS, "returnByValue": True}, session)
+                        data = read.get("result", {}).get("value")
+                        if data:
+                            return data
+                        time.sleep(.35)
+                    return {"причина": "ipnorm не завершил проверку за 70 с"}
+                finally:
+                    call("Target.closeTarget", {"targetId": target})
+
+            try:
+                return {name: safe(lambda: profile(name)) for name in ("claude", "google")}
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+
+
+BROWSER_ROWS = """(() => {
+ const q = s => document.querySelector(s);
+ const state = q('#stage')?.dataset.state;
+ if (state === 'fail') return {причина: q('#err')?.textContent || 'ошибка ipnorm'};
+ if (state !== 'done') return null;
+ const rows = [...document.querySelectorAll('#checks [role=listitem]')].map(e => ({
+   статус: [...e.classList].find(c => c.startsWith('s-'))?.slice(2),
+   название: e.querySelector('.lbl')?.textContent, значение: e.querySelector('.v')?.textContent
+ }));
+ const score = q('#score')?.firstChild?.nodeValue?.trim();
+ if (!rows.length || !/^\\d+$/.test(score)) return null;
+ return {балл: Number(score), адрес: q('#f-ip')?.textContent, проверки: rows};
+})()"""
+
+
+def rating(report):
+    # Собственная оценка измеренных характеристик IP, без свойств браузера.
+    parts = []
+    geo_data = report.get("ip-api", {})
+    if all(k in geo_data for k in ("mobile", "hosting", "proxy")):
+        points = 13 if geo_data["mobile"] else 5 if geo_data["hosting"] else 6 if geo_data["proxy"] else 15
+        parts.append(("Тип сети", points, 15))
+    det = report.get("proxycheck v3", {})
+    if type(det.get("risk")) in (float, int) and 0 <= det["risk"] <= 100:
+        parts.append(("Репутация proxycheck v3", int((100 - det["risk"]) / 10 + .5), 10))
+    states = [report.get(z, {}).get("результат") for z in ZONES]
+    if "в списке" in states or all(s == "записи нет" for s in states):
+        parts.append(("Списки DNSBL", 0 if "в списке" in states else 8, 8))
+    return {"пункты": parts, "баллы": sum(p for _, p, _ in parts),
+            "проверенный максимум": sum(m for _, _, m in parts), "полный максимум": 33}
+
+
+def terminal(report, color):
+    def paint(value, code):
+        s = re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", str(value))
+        return f"\033[{code}m{s}\033[0m" if color else s
+
+    def row(title, value, code="36"):
+        print("  " + paint(title, code) + "  " + paint(value, "0"))
+
+    print(paint("IPCHECK  " + report.get("IP", "адрес не определён"), "1;36"))
+    for name, value in report.items():
+        if name in ("IP", "Оценка IP", "ipnorm"):
+            continue
+        if not isinstance(value, dict):
+            row(name, value)
+        elif name in ZONES:
+            state = value["результат"]
+            details = [value.get("источник", "DNS"), value.get("причина")]
+            if "HTTP" in value:
+                details.append("HTTP " + str(value["HTTP"]))
+            dns = value.get("DNS", value)
+            if "контроль +" in dns and dns["контроль +"]["status"] == "NXDOMAIN":
+                details.append("DNS не нашёл контрольный адрес")
+            if "ответ" in value:
+                details.append(value["ответ"]["status"])
+            row(name, " · ".join(filter(None, [state, *details])),
+                {"в списке": "31", "записи нет": "32"}.get(state, "33"))
+        elif name.startswith("proxycheck") and "risk" in value:
+            risk = value["risk"]
+            row(name, " · ".join(f"{k}={v}" for k, v in value.items()),
+                "31" if float(risk) > 60 else "33" if float(risk) > 30 else "32")
+        else:
+            row(name, " · ".join(f"{k}={v}" for k, v in value.items()), "33" if "причина" in value else "36")
+    rating_data = report["Оценка IP"]
+    print(paint("Оценка IP по измеренным пунктам", "1;36"))
+    for name, pts, maximum in rating_data["пункты"]:
+        row(name, f"{pts}/{maximum}", "32" if pts == maximum else "33")
+    row("Итого", f"{rating_data['баллы']} из {rating_data['проверенный максимум']} измеренных · полная шкала 33", "1;36")
+    if "ipnorm" in report:
+        print(paint("Браузерные проверки ipnorm · отдельный профиль Chrome", "1;36"))
+        profiles = report["ipnorm"]
+        if "причина" in profiles:
+            row("Браузер", profiles["причина"], "33")
+        for name in ("claude", "google"):
+            if name not in profiles:
+                continue
+            data = profiles[name]
+            if "проверки" not in data:
+                row(name, data.get("причина", "нет данных"), "33")
+                continue
+            print(paint(f"{name.upper()}  {data['балл']}/100  ·  {data['адрес']}", "1;35"))
+            for check in data["проверки"]:
+                code, mark = {"ok": ("32", "✓"), "warn": ("33", "!"), "bad": ("31", "✗")}.get(check["статус"], ("36", "·"))
+                row(mark + " " + str(check["название"]), check["значение"], code)
+
+
+
 def main():
     parser = argparse.ArgumentParser(prog="ipcheck", description=__doc__)
-    modes = parser.add_mutually_exclusive_group(required=True)
+    modes = parser.add_mutually_exclusive_group()
     modes.add_argument("ip", nargs="?", help="публичный адрес для проверки")
     modes.add_argument("--self", action="store_true", help="проверить прямой выход терминала")
     parser.add_argument("--ipv6", action="store_true", help="использовать IPv6 в режиме --self")
     parser.add_argument("--json", action="store_true", help="показать полный отчёт в JSON")
+    parser.add_argument("--ip-only", action="store_true", help="пропустить браузерные проверки ipnorm.com")
+    parser.add_argument("--color", choices=("auto", "always", "never"), default="auto", help="цвет терминального отчёта")
     args = parser.parse_args()
+    if not args.ip:
+        args.self = True
     if args.ipv6 and not args.self:
         parser.error("--ipv6 применяется с --self")
     report = {"время UTC": datetime.now(timezone.utc).isoformat(timespec="seconds")}
@@ -180,16 +349,15 @@ def main():
         else:
             report["DNSBL"] = "IPv4-проверки пропущены для IPv6"
         jobs["zen.spamhaus.org"] = lambda: zen(ip)
+        if not args.ip_only:
+            jobs["ipnorm"] = lambda: browser_report(ip)
         with ThreadPoolExecutor(len(jobs)) as pool:
             report.update(zip(jobs, pool.map(safe, jobs.values())))
+    report["Оценка IP"] = rating(report)
     if args.json:
         print(json.dumps(report, indent=2, ensure_ascii=False))
     else:
-        for k, v in report.items():
-            if k in ZONES and "ответ" in v:
-                print(f"{k}: {v['результат']} ({v['ответ']['status']}, {', '.join(v['ответ']['A']) or 'нет A'})")
-            else:
-                print(k, json.dumps(v, ensure_ascii=False) if isinstance(v, dict) else v, sep=": ")
+        terminal(report, args.color == "always" or (args.color == "auto" and sys.stdout.isatty() and "NO_COLOR" not in os.environ))
     return 0 if ip else 1
 
 
