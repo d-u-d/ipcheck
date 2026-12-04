@@ -610,7 +610,7 @@ def comparison_table(entries, color):
                 parts.append(f"\033[{code}m{value}\033[0m" if color else value)
             print(" │ ".join(parts))
 
-    emit([("Параметр", "1;36")] + [(f"{i}. {label}", "1;36") for i, (label, _) in enumerate(entries, 1)])
+    emit([("Параметр", "1;36")] + [(f"{i}. {label}" if i else label, "1;36") for i, (label, _) in enumerate(entries)])
     print("─┼─".join("─" * w for w in widths))
     for name in names:
         emit([(name, "1")] + [col.get(name, ("—", "90")) for col in columns])
@@ -625,7 +625,7 @@ def main():
     modes.add_argument("--self", action="store_true", help="проверить прямой выход терминала")
     proxies = parser.add_mutually_exclusive_group()
     proxies.add_argument("--proxy-list", nargs="?", const="-", metavar="ФАЙЛ",
-                         help="сравнить 1–10 прокси: файл или стандартный ввод, по одному на строку")
+                         help="сравнить текущий выход и 1–10 прокси: файл или стандартный ввод, по одному на строку")
     proxies.add_argument("--proxy", nargs="?", const="", metavar="ПРОТОКОЛ:IP:ПОРТ[:ЛОГИН:ПАРОЛЬ]",
                         help="проверить выход http/https/socks5; без значения — скрытый ввод")
     parser.add_argument("--ipv6", action="store_true", help="использовать IPv6 в режиме --self")
@@ -644,7 +644,7 @@ def main():
                 parser.error("прокси автоматически определяет свой выход; убери отдельный IP или --ipv6")
             if args.proxy_list is not None:
                 values = read_list(args.proxy_list)
-                configs = []
+                configs = [("Прямое соединение", None)]
                 for i, value in enumerate(values, 1):
                     try:
                         config = proxy_config(value)
@@ -658,7 +658,7 @@ def main():
                     try:
                         return label, collect(args, config)
                     except (ValueError, OSError, subprocess.SubprocessError) as exc:
-                        failed = {"режим":"выход прокси", "Ошибка":str(exc)}
+                        failed = {"режим":"выход прокси" if config else "свой выход", "Ошибка":str(exc)}
                         failed["Оценка IP"] = rating(failed)
                         failed["Профили"] = profile_scores(failed)
                         return label, failed
