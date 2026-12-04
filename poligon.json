@@ -52,6 +52,31 @@
       "notes": [
         "Внешние базы могут временно не отвечать"
       ]
+    },
+    {
+      "id": "mailcheck-cli",
+      "description": "Проверка отдельной команды mailcheck",
+      "event": "source_changed",
+      "paths": [
+        "mailcheck",
+        "poligon.json"
+      ],
+      "target_id": "mac",
+      "task_id": "mailcheck-cli",
+      "input_kind": "snapshot",
+      "state": "planned",
+      "checks": [
+        "Проверить синтаксис адреса, контрольный хеш HBL, JSON и обычный вывод через опубликованный скрипт"
+      ],
+      "success_criteria": [
+        "Ящик и домен разделены, пропущенные источники исключены из числа проверенных баз"
+      ],
+      "evidence": [
+        "mailcheck"
+      ],
+      "notes": [
+        "Внешние базы могут временно не отвечать"
+      ]
     }
   ]
 }

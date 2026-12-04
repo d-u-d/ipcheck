@@ -1,0 +1,223 @@
+#!/bin/sh
+exec python3 - "$@" <<'PYTHON'
+"""Проверка репутации email и домена по независимым источникам."""
+import argparse
+import base64
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+import hashlib
+import http.client
+import json
+import os
+import re
+import subprocess
+import sys
+from urllib.parse import quote, urlencode
+
+UNKNOWN = "не проверено"
+LISTED = "есть запись"
+CLEAR = "записи нет"
+
+
+def address(value):
+    local, sep, domain = value.strip().rpartition("@")
+    if not sep or not re.fullmatch(r"[a-zA-Z0-9!#$%&'*+/=?^_`{|}~.-]{1,64}", local):
+        raise argparse.ArgumentTypeError("нужен email с обычной латинской локальной частью")
+    try:
+        domain = domain.encode("idna").decode().lower()
+    except UnicodeError:
+        domain = ""
+    if (local.startswith(".") or local.endswith(".") or ".." in local or "." not in domain
+            or len(local) + len(domain) + 1 > 254 or not all(
+                re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+                for label in domain.split("."))):
+        raise argparse.ArgumentTypeError("некорректный адрес")
+    return local + "@" + domain
+
+
+def api(host, path, headers=None):
+    conn = http.client.HTTPSConnection(host, timeout=8)
+    try:
+        conn.request("GET", path, headers={"User-Agent":"mailcheck/1.0", "Accept":"application/json", **(headers or {})})
+        response = conn.getresponse()
+        if response.status != 200:
+            raise ValueError(f"HTTP {response.status}")
+        data = json.loads(response.read(1048576))
+        if not isinstance(data, dict):
+            raise ValueError("неожиданный формат ответа")
+        return data
+    finally:
+        conn.close()
+
+
+def flag(value):
+    if type(value) not in (int, bool) or value not in (0, 1):
+        raise ValueError("источник не вернул признак записи")
+    return LISTED if value else CLEAR
+
+
+def forum(email):
+    digest = hashlib.md5(email.lower().encode()).hexdigest()
+    data = api("api.stopforumspam.org", "/api?json&emailhash=" + digest)
+    item = data.get("emailhash", {})
+    if data.get("success") != 1 or item.get("value") != digest:
+        raise ValueError("неподтверждённый ответ")
+    return flag(item.get("appears")), "сообщений: " + str(item.get("frequency", "—"))
+
+
+def cleantalk(email):
+    key = os.getenv("CLEANTALK_API_KEY")
+    if not key:
+        return UNKNOWN, "нужен CLEANTALK_API_KEY"
+    token = "email_" + hashlib.sha256(email.lower().encode()).hexdigest()
+    query = urlencode({"method_name":"spam_check","auth_key":key,"email":token})
+    data = api("api.cleantalk.org", "/?" + query)
+    return flag(data["data"][token]["appears"]), "проверен SHA-256 адреса"
+
+
+def emailrep(email):
+    key = os.getenv("EMAILREP_API_KEY")
+    if not key:
+        return UNKNOWN, "нужен EMAILREP_API_KEY"
+    data = api("emailrep.io", "/" + quote(email, safe=""), {"Key":key})
+    if str(data.get("email")).lower() != email.lower():
+        raise ValueError("ответ для другого адреса")
+    return flag(data["details"]["blacklisted"]), "репутация: " + str(data.get("reputation","—"))
+
+
+def dns(name, kind):
+    result = subprocess.run(["dig", "+time=3", "+tries=1", "+noall", "+comments", "+answer", "-f", "-"],
+                            input=f"{name}. {kind}\n", capture_output=True, text=True, timeout=6)
+    status = re.search(r"status: ([A-Z]+)", result.stdout)
+    if result.returncode or not status or status[1] not in ("NXDOMAIN", "NOERROR"):
+        raise ValueError("ошибка DNS")
+    records = re.findall(r"^\S+\s+\d+\s+IN\s+" + kind + r"\s+(.+)$", result.stdout, re.M)
+    return status[1], records
+
+
+def spamhaus(target, control, zone, codes):
+    def lookup(value):
+        return dns(value + "." + zone, "A")
+    status, sample = lookup(control)
+    if status != "NOERROR" or not sample or not set(sample) <= codes:
+        return UNKNOWN, "положительный контроль не прошёл"
+    status, records = lookup(target)
+    if status == "NXDOMAIN" and not records:
+        return CLEAR, "контроль прошёл"
+    if status == "NOERROR" and records and set(records) <= codes:
+        return LISTED, ", ".join(sorted(set(records)))
+    return UNKNOWN, "неожиданный ответ DNS"
+
+
+def hbl_hash(email):
+    local, domain = email.lower().split("@")
+    local = local.split("+", 1)[0]
+    if domain in ("googlemail.com", "gmail.com"):
+        local, domain = local.replace(".", ""), "gmail.com"
+    digest = hashlib.sha256((local + "@" + domain).encode()).digest()
+    return base64.b32encode(digest).decode().rstrip("=") + "._email"
+
+
+def hbl(email):
+    key = os.getenv("SPAMHAUS_DQS_KEY", "")
+    if not re.fullmatch("[a-zA-Z0-9]{26}", key):
+        return UNKNOWN, "нужен SPAMHAUS_DQS_KEY с доступом к HBL"
+    return spamhaus(hbl_hash(email), hbl_hash("user@hbltest.com"),
+                    key + ".hbl.dq.spamhaus.net", {"127.0.3.2"})
+
+
+def dbl(domain):
+    codes = {f"127.0.1.{i}" for i in (2,4,5,6,102,103,104,105,106)}
+    state, detail = run(lambda: spamhaus(domain, "dbltest.com", "dbl.spamhaus.org", codes))
+    if state != UNKNOWN:
+        return state, detail
+    key = os.getenv("SPAMHAUS_QUERY_KEY", "")
+    helper = os.path.expanduser("~/bin/kpget")
+    if not key and os.access(helper, os.X_OK):
+        proc = subprocess.run([helper, "spamhaus"], capture_output=True, text=True, timeout=10)
+        if proc.returncode == 0:
+            key = proc.stdout.strip()
+    if not key:
+        return state, detail
+    conn = http.client.HTTPSConnection("apibl.spamhaus.net", timeout=8)
+    try:
+        conn.request("GET", "/lookup/v1/DBL/" + domain,
+                     headers={"Accept":"application/json","Authorization":"Bearer " + key})
+        response = conn.getresponse()
+        if response.status not in (200, 404):
+            return UNKNOWN, f"HTTPS {response.status}"
+        data = json.loads(response.read(65536))
+        if data.get("status") == response.status:
+            if response.status == 404:
+                return CLEAR, "Spamhaus HTTPS 404"
+            records = data.get("resp")
+            if isinstance(records, list) and records and all(x in (2002,2004,2005,2006,2102,2103,2104,2105,2106) for x in records):
+                return LISTED, "Spamhaus HTTPS " + ", ".join(map(str, records))
+        return UNKNOWN, "неожиданный ответ Spamhaus HTTPS"
+    finally:
+        conn.close()
+
+
+def mail_route(domain):
+    status, records = dns(domain, "MX")
+    if status == "NXDOMAIN":
+        return "домен не найден", "NXDOMAIN"
+    if records == ["0 ."]:
+        return "почта отключена", "домен объявил Null MX"
+    if records:
+        return "есть MX", ", ".join(records)
+    for kind in ("A","AAAA"):
+        if dns(domain, kind)[1]:
+            return "неявный MX", "без MX, предусмотрена доставка на адрес домена"
+    return "нет маршрута", "нет MX, A и AAAA"
+
+
+def run(job):
+    try:
+        return job()
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, http.client.HTTPException, subprocess.SubprocessError) as err:
+        detail = str(err) if type(err) is ValueError and str(err).startswith("HTTP ") else "источник недоступен или ответ не распознан"
+        return UNKNOWN, detail
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="mailcheck", description=__doc__, epilog=
+        "Stop Forum Spam и CleanTalk получают хеш, EmailRep при наличии ключа — полный email. DNS получает домен.")
+    parser.add_argument("email", type=address)
+    parser.add_argument("--json", action="store_true", help="вывести JSON")
+    args = parser.parse_args()
+    domain = args.email.split("@")[1]
+    jobs = [
+        ("ящик","Stop Forum Spam",lambda: forum(args.email)),
+        ("ящик","CleanTalk",lambda: cleantalk(args.email)),
+        ("ящик","EmailRep",lambda: emailrep(args.email)),
+        ("ящик","Spamhaus HBL",lambda: hbl(args.email)),
+        ("домен","Spamhaus DBL",lambda: dbl(domain)),
+        ("домен","Приём почты",lambda: mail_route(domain))]
+    with ThreadPoolExecutor(len(jobs)) as pool:
+        results = list(pool.map(run, [job for _, _, job in jobs]))
+    rows = [dict(объект=scope, источник=name, результат=state, детали=detail)
+            for (scope,name,_),(state,detail) in zip(jobs,results)]
+    tested = sum(row["результат"] in (LISTED,CLEAR) for row in rows if row["объект"] == "ящик")
+    listed = [r["источник"] for r in rows if r["объект"] == "ящик" and r["результат"] == LISTED]
+    summary = f"Проверено баз ящика: {tested}/4. " + ("Есть запись: " + ", ".join(listed) if listed else
+              "В проверенных базах записей нет." if tested else "Статус ящика неизвестен.")
+    if args.json:
+        print(json.dumps({"email":args.email,"время UTC":datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                          "проверки":rows,"итог":summary}, ensure_ascii=False, indent=2))
+    else:
+        print("MAILCHECK  " + args.email)
+        for row in rows:
+            state = row["результат"]
+            line = f"{row['объект']:6}  {row['источник']:16}  {state} · {row['детали']}"
+            line = re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", line)
+            if sys.stdout.isatty() and "NO_COLOR" not in os.environ:
+                color = "31" if state in (LISTED,"нет маршрута","почта отключена","домен не найден") else "33" if state == UNKNOWN else "32"
+                line = f"\033[{color}m{line}\033[0m"
+            print(line)
+        print(summary)
+
+
+if __name__ == "__main__":
+    main()
+PYTHON
